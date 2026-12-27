@@ -1987,6 +1987,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --msg-control, start paused/idle waiting for a /msg 'start' command.",
     )
+    p.add_argument(
+        "--on-match-cmd",
+        help="Optional command to execute when a match is found (receives MATCH_TRADE, MATCH_RULE, MATCH_ROLL env vars).",
+    )
     return p
 
 
@@ -2158,6 +2162,16 @@ def main() -> int:
                         if args.close_on_match:
                             close_to_playing(client)
                         beep_alert()
+                        if args.on_match_cmd:
+                            try:
+                                env = os.environ.copy()
+                                env["MATCH_TRADE"] = offer.summary()
+                                env["MATCH_RULE"] = rule.describe()
+                                env["MATCH_ROLL"] = str(session.attempt)
+                                subprocess.Popen(args.on_match_cmd, shell=True, env=env)
+                                print(f"  Triggered --on-match-cmd.", flush=True)
+                            except Exception as exc:
+                                print(f"  Warning: --on-match-cmd failed: {exc}", flush=True)
                         if msg_ctrl is not None:
                             msg_ctrl.notify(
                                 client,
