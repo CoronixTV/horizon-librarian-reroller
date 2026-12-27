@@ -75,6 +75,7 @@ Send whispers to the AFK account with `/msg <bot> <command>`:
 | `lectern <x y z\|auto>` | Pin lectern coordinates or reset to auto-detect |
 | `villager <id\|auto>` | Pin villager entity ID or reset to auto-detect |
 | `look <yaw> <pitch>` | Face a specific direction and save it as home look direction |
+| `sneak on\|off` | Toggle always-sneak mode (on by default) |
 | `help` | Whisper back the command summary |
 
 > **Tip:** On match found in `--msg-control` mode, the bot beeps, whispers the winning trade back to you, and pauses in `IDLE` mode instead of exiting — so another account can lock in the trade, move the bot (`come` or `pos X Y Z`), update goals (`remove ...`), and `start` the next villager hands-free.
@@ -91,6 +92,7 @@ Send whispers to the AFK account with `/msg <bot> <command>`:
 | `--price-mode {base,adjusted}` | Compare max price against unmodified `base` price (default) or `adjusted` price |
 | `--lectern X Y Z` | Pin lectern block coordinates (auto-detected within 6 blocks if omitted) |
 | `--villager ID` | Pin villager entity ID (auto-detected nearest unlocked adult if omitted) |
+| `--no-sneak` | Disable always-sneak mode (by default the script keeps `shift` held at all times) |
 | `--min-durability N` | Stop before axe durability drops below `N` (default: `25`) |
 | `--close-on-match` | Close the trade screen when a match is found (default: leave open) |
 | `--stop-on-pause` | Exit instead of waiting if the game is paused |

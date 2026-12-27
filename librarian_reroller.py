@@ -593,9 +593,10 @@ class HorizonError(RuntimeError):
 class HorizonClient:
     """Line-oriented client for Horizon's local control socket."""
 
-    def __init__(self, control_path: str | None = None, timeout: float = 35.0):
+    def __init__(self, control_path: str | None = None, timeout: float = 35.0, keep_sneak: bool = True):
         self.control_path = control_path or self._default_control_path()
         self.timeout = timeout
+        self.keep_sneak = keep_sneak
         self.sock: socket.socket | None = None
         self.fp = None
 
@@ -921,6 +922,7 @@ def ensure_clear_of_block(
         # Face the lectern cell center and walk backward cleanly out of it
         client.cmd(f"look-at {bx + 0.5:.2f} {by + 0.5:.2f} {bz + 0.5:.2f}")
         client.cmd("move back 0.25 --sneak")
+        ensure_sneaking(client)
         time.sleep(0.08)
     # Fallback: direct goto home_pos if still overlapping
     if home_pos is not None:
@@ -928,6 +930,25 @@ def ensure_clear_of_block(
             client.cmd(f"goto {home_pos[0]:.2f} {home_pos[1]:.2f} {home_pos[2]:.2f} --near 0.2 --direct --timeout 3")
         except HorizonError:
             pass
+    ensure_sneaking(client)
+
+
+def ensure_sneaking(client: HorizonClient) -> None:
+    """Keep the sneak (shift) key held down whenever client.keep_sneak is enabled."""
+    if not client.keep_sneak:
+        return
+    try:
+        client.cmd("key shift down")
+    except HorizonError:
+        pass
+
+
+def release_sneak(client: HorizonClient) -> None:
+    """Release the sneak (shift) key cleanly."""
+    try:
+        client.cmd("key shift up")
+    except HorizonError:
+        pass
 
 
 def _dist_xz(a: list[float], b: list[float]) -> float:
@@ -959,6 +980,7 @@ def return_to_home(
             step_s = min(0.35, max(0.10, dist / 1.3))
             client.cmd(f"look-at {hx:.3f} {hy + 1.2:.3f} {hz:.3f}")
             client.cmd(f"move forward {step_s:.2f} --sneak")
+            ensure_sneaking(client)
             time.sleep(0.06)
 
     if lectern_pos is not None:
@@ -966,6 +988,7 @@ def return_to_home(
 
     if home_yaw is not None and home_pitch is not None:
         client.cmd(f"look {home_yaw:.3f} {home_pitch:.3f}")
+    ensure_sneaking(client)
 
 
 def ensure_lectern_in_hotbar(
@@ -1008,6 +1031,7 @@ def ensure_lectern_in_hotbar(
                 client.cmd(f"click-slot {main_slot}")
                 time.sleep(0.08)
             client.cmd("close")
+            ensure_sneaking(client)
             time.sleep(0.15)
             continue
 
@@ -1031,9 +1055,11 @@ def ensure_lectern_in_hotbar(
                 )
                 client.cmd(f"look-at {target_pt[0]:.2f} {target_pt[1] + 0.3:.2f} {target_pt[2]:.2f}")
                 client.cmd("move forward 0.35 --sneak")
+                ensure_sneaking(client)
                 time.sleep(0.25)
                 if attempt == 2:
                     client.cmd("move forward 0.35 --sneak")
+                    ensure_sneaking(client)
                     time.sleep(0.25)
 
     if moved_for_pickup:
@@ -1066,6 +1092,7 @@ def check_safety(client: HorizonClient, last_seq: int, stop_on_pause: bool) -> t
             st = client.cmd("state")
             if st.get("screen") != "paused" and not st.get("paused"):
                 print("  Resumed!")
+                ensure_sneaking(client)
                 break
     return new_last, new_chat_events
 
@@ -1077,7 +1104,9 @@ def close_to_playing(client: HorizonClient) -> None:
         for _ in range(20):
             time.sleep(0.05)
             if client.cmd("state").get("screen") == "playing":
+                ensure_sneaking(client)
                 return
+    ensure_sneaking(client)
 
 
 def read_slot_map(screen_data: dict[str, Any]) -> dict[int, dict[str, Any]]:
@@ -1613,7 +1642,7 @@ def handle_msg_command(
                 "Commands: start | stop | status | inspect | quit | "
                 "goals | add <spec,...> | set <spec,...> | remove <ench> | clear | "
                 "pricemode base|adjusted | pos <x y z> [direct] | come | goto <player> | "
-                "here | lectern <x y z|auto> | villager <id|auto> | look <yaw pitch>"
+                "here | lectern <x y z|auto> | villager <id|auto> | look <yaw pitch> | sneak on|off"
             )
             return
 
@@ -1816,9 +1845,24 @@ def handle_msg_command(
             yaw, pitch = float(toks[0]), float(toks[1])
             close_to_playing(client)
             client.cmd(f"look {yaw:.3f} {pitch:.3f}")
+            ensure_sneaking(client)
             session.home_yaw = yaw
             session.home_pitch = pitch
             reply(f"Looking at yaw={yaw:.1f}, pitch={pitch:.1f}.")
+            return
+
+        if cmd == "sneak":
+            val = rest.strip().lower()
+            if val in ("on", "true", "1"):
+                client.keep_sneak = True
+                ensure_sneaking(client)
+                reply("Always-sneak enabled (holding shift).")
+            elif val in ("off", "false", "0"):
+                client.keep_sneak = False
+                release_sneak(client)
+                reply("Always-sneak disabled.")
+            else:
+                reply(f"Always-sneak is {'ON' if client.keep_sneak else 'OFF'}. Usage: sneak on|off")
             return
 
         if cmd in ("pos", "goto", "move", "come"):
@@ -1852,6 +1896,7 @@ def handle_msg_command(
             tx, ty, tz = target_xyz
             reply(f"Walking to ({tx:.1f}, {ty:.1f}, {tz:.1f})...")
             res = client.cmd(f"goto {tx:.2f} {ty:.2f} {tz:.2f} --near {near_r:.1f}{direct_flag} --timeout 45")
+            ensure_sneaking(client)
             session.capture_home(client)
             session.lectern_pos = None
             session.lectern_pinned = False
@@ -1916,7 +1961,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--match", help="Case-insensitive regex/substring match against raw trade text/tooltip.")
     p.add_argument("--lectern", nargs=3, type=int, metavar=("X", "Y", "Z"), help="Lectern block coordinates (auto-detected if omitted).")
     p.add_argument("--villager", type=int, help="Villager entity ID (auto-detected nearest adult unlocked villager if omitted).")
-    p.add_argument("--sneak", action="store_true", help="Sneak when placing the lectern.")
+    p.add_argument("--sneak", action="store_true", help="Keep sneaking at all times (now enabled by default; retained for compatibility).")
+    p.add_argument("--no-sneak", action="store_true", help="Disable always-sneak mode (stand up instead of holding shift).")
     p.add_argument("--no-collect", action="store_true", help="Do not run `collect` if a broken lectern is out of pickup range.")
     p.add_argument("--min-durability", type=int, default=25, help="Stop before axe durability falls below this value (default: 25).")
     p.add_argument("--ui-delay", type=float, default=0.25, help="Seconds to wait after opening trade menu (default: 0.25).")
@@ -1977,7 +2023,7 @@ def main() -> int:
         )
         return 2
 
-    client = HorizonClient(control_path=args.control_file)
+    client = HorizonClient(control_path=args.control_file, keep_sneak=not args.no_sneak)
     ocr: WindowsOcrWorker | None = WindowsOcrWorker() if os.name == "nt" else None
     tmp_shot = os.path.join(tempfile.gettempdir(), "horizon-librarian-tooltip.png")
     msg_ctrl: MsgController | None = MsgController(args.allow_sender) if args.msg_control else None
@@ -1986,6 +2032,7 @@ def main() -> int:
         client.connect()
         hello = client.cmd("hello")
         print(f"Connected to Horizon {hello.get('release')} (protocol {hello.get('protocol')})")
+        ensure_sneaking(client)
 
         if args.inspect:
             v = find_villager(client, args.villager, radius=8.0)
@@ -2052,6 +2099,7 @@ def main() -> int:
                 continue
 
             if not session.running:
+                ensure_sneaking(client)
                 time.sleep(0.35)
                 continue
 
@@ -2138,6 +2186,7 @@ def main() -> int:
                     if axe_slot is not None:
                         client.cmd(f"select {axe_slot + 1}")
                     client.cmd(f"break {lx} {ly} {lz} --timeout 10")
+                    ensure_sneaking(client)
 
                     drop_start = time.time()
                     warned_drop = False
@@ -2178,7 +2227,7 @@ def main() -> int:
                 )
                 ensure_clear_of_block(client, lx, ly, lz, session.home_pos)
                 client.cmd(f"select {lectern_slot + 1}")
-                sneak_flag = " --sneak" if args.sneak else ""
+                sneak_flag = " --sneak" if client.keep_sneak else ""
                 try:
                     client.cmd(f"place {lx} {ly} {lz}{sneak_flag}")
                 except HorizonError as exc:
@@ -2186,6 +2235,7 @@ def main() -> int:
                     return_to_home(client, session.home_pos, session.home_yaw, session.home_pitch, (lx, ly, lz))
                     time.sleep(0.3)
                     client.cmd(f"place {lx} {ly} {lz}{sneak_flag}")
+                ensure_sneaking(client)
                 if session.home_yaw is not None and session.home_pitch is not None:
                     client.cmd(f"look {session.home_yaw:.3f} {session.home_pitch:.3f}")
 
@@ -2250,6 +2300,8 @@ def main() -> int:
         print(f"\nStopped: {exc}", file=sys.stderr)
         return 1
     finally:
+        if client.keep_sneak and client.sock is not None:
+            release_sneak(client)
         if ocr is not None:
             ocr.close()
         client.close()
