@@ -28,6 +28,9 @@ Examples:
 
     # Reroll until Unbreaking III (<= 20 em) OR Efficiency V (<= 30 em):
     python3.15 librarian_reroller.py --target unbreaking:3:20 --target efficiency:5:30
+
+    # Remote-controllable via in-game /msg whispers from trusted accounts:
+    python3.15 librarian_reroller.py --msg-control --allow-sender CoronixTV --idle
 """
 
 from __future__ import annotations
@@ -42,10 +45,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-# Canonical enchantment ID -> common aliases (English + German)
+# Canonical enchantment ID -> common aliases (English + German, used for both CLI and OCR)
 ENCHANT_ALIASES: dict[str, list[str]] = {
     "mending": ["mending", "reparatur"],
     "unbreaking": ["unbreaking", "haltbarkeit"],
@@ -84,10 +87,72 @@ ENCHANT_ALIASES: dict[str, list[str]] = {
     "piercing": ["piercing", "durchschuss"],
     "density": ["density", "dichte"],
     "breach": ["breach", "durchbruch"],
+    "lunge": ["lunge", "ausfall"],
     "wind_burst": ["wind burst", "wind_burst", "windstoß", "windstoss"],
     "curse_of_binding": ["curse of binding", "binding_curse", "curse_of_binding", "fluch der bindung"],
     "curse_of_vanishing": ["curse of vanishing", "vanishing_curse", "curse_of_vanishing", "fluch des verschwindens"],
 }
+
+# Extra chat/CLI shorthands (not used in OCR matching to avoid false positives)
+CHAT_SHORTHAND_ALIASES: dict[str, str] = {
+    "mend": "mending",
+    "unb": "unbreaking",
+    "effi": "efficiency",
+    "eff": "efficiency",
+    "fort": "fortune",
+    "silk": "silk_touch",
+    "sharp": "sharpness",
+    "bane": "bane_of_arthropods",
+    "boa": "bane_of_arthropods",
+    "kb": "knockback",
+    "fa": "fire_aspect",
+    "loot": "looting",
+    "sweeping": "sweeping_edge",
+    "prot": "protection",
+    "fp": "fire_protection",
+    "fire_prot": "fire_protection",
+    "fireprot": "fire_protection",
+    "ff": "feather_falling",
+    "feather": "feather_falling",
+    "bp": "blast_protection",
+    "blast_prot": "blast_protection",
+    "blastprot": "blast_protection",
+    "pp": "projectile_protection",
+    "proj_prot": "projectile_protection",
+    "projprot": "projectile_protection",
+    "resp": "respiration",
+    "aqua": "aqua_affinity",
+    "depth": "depth_strider",
+    "frost": "frost_walker",
+    "inf": "infinity",
+    "lots": "luck_of_the_sea",
+    "qc": "quick_charge",
+    "binding": "curse_of_binding",
+    "vanishing": "curse_of_vanishing",
+}
+
+ENCHANT_MAX_LEVEL: dict[str, int] = {
+    "mending": 1, "unbreaking": 3, "efficiency": 5, "fortune": 3, "silk_touch": 1,
+    "sharpness": 5, "smite": 5, "bane_of_arthropods": 5, "knockback": 2,
+    "fire_aspect": 2, "looting": 3, "sweeping_edge": 3, "protection": 4,
+    "fire_protection": 4, "feather_falling": 4, "blast_protection": 4,
+    "projectile_protection": 4, "respiration": 3, "aqua_affinity": 1,
+    "thorns": 3, "depth_strider": 3, "frost_walker": 2, "power": 5,
+    "punch": 2, "flame": 1, "infinity": 1, "luck_of_the_sea": 3, "lure": 3,
+    "loyalty": 3, "impaling": 5, "riptide": 3, "channeling": 1, "multishot": 1,
+    "quick_charge": 3, "piercing": 4, "density": 5, "breach": 4, "lunge": 3,
+    "wind_burst": 3, "curse_of_binding": 1, "curse_of_vanishing": 1,
+}
+
+TREASURE_ENCHANTS: set[str] = {
+    "mending", "frost_walker", "curse_of_binding", "curse_of_vanishing",
+}
+
+
+def cheapest_base_price(enchant: str, level: int) -> int:
+    """Return Minecraft Java Edition's lowest possible unmodified librarian emerald price."""
+    base = 2 + 3 * max(1, level)
+    return min(64, base * 2 if enchant in TREASURE_ENCHANTS else base)
 
 # Roman numerals + common Minecraft pixel-font OCR confusions (e.g. II -> 11, III -> 111, IV -> 1V)
 LEVEL_TOKENS: dict[str, int] = {
@@ -451,11 +516,15 @@ def decode_mc_prices(grid: list[str]) -> tuple[int | None, int | None, bool]:
 
 
 def normalize_enchant_id(name: str) -> str:
-    """Normalize an enchantment name/alias to its bare canonical id (e.g. 'mending')."""
+    """Normalize an enchantment name/alias/shorthand to its bare canonical id (e.g. 'mending')."""
     cleaned = name.strip().lower().removeprefix("minecraft:").replace("-", "_").replace(" ", "_")
     if cleaned in ENCHANT_ALIASES:
         return cleaned
+    if cleaned in CHAT_SHORTHAND_ALIASES:
+        return CHAT_SHORTHAND_ALIASES[cleaned]
     space_form = name.strip().lower().removeprefix("minecraft:")
+    if space_form in CHAT_SHORTHAND_ALIASES:
+        return CHAT_SHORTHAND_ALIASES[space_form]
     for canon, aliases in ENCHANT_ALIASES.items():
         if space_form in aliases or cleaned in aliases:
             return canon
@@ -972,13 +1041,17 @@ def ensure_lectern_in_hotbar(
     raise HorizonError("No lectern found in inventory after breaking! Make sure you stand close to the lectern (or keep extra lecterns in your inventory).")
 
 
-def check_safety(client: HorizonClient, last_seq: int, stop_on_pause: bool) -> int:
+def check_safety(client: HorizonClient, last_seq: int, stop_on_pause: bool) -> tuple[int, int]:
+    """Check hurt/death events and pause state. Returns (new_last_seq, new_chat_event_count)."""
     ev = client.cmd(f"events --since {last_seq}")
     new_last = int(ev.get("last", last_seq))
+    new_chat_events = 0
     for item in ev.get("events") or []:
-        kind = item.get("kind")
+        kind = item.get("event") or item.get("kind")
         if kind in ("hurt", "death"):
             raise HorizonError(f"Safety abort: detected `{kind}` event ({item})! Stopping AFK script.")
+        if kind == "chat":
+            new_chat_events += 1
 
     st = client.cmd("state")
     screen = st.get("screen")
@@ -994,7 +1067,7 @@ def check_safety(client: HorizonClient, last_seq: int, stop_on_pause: bool) -> i
             if st.get("screen") != "paused" and not st.get("paused"):
                 print("  Resumed!")
                 break
-    return new_last
+    return new_last, new_chat_events
 
 
 def close_to_playing(client: HorizonClient) -> None:
@@ -1136,13 +1209,688 @@ def open_and_read_trades(
     return offers
 
 
-def parse_target_spec(spec: str) -> TargetRule:
-    """Parse 'enchant[:min_level[:max_price]]', e.g. 'mending:1:14' or 'unbreaking:3:20'."""
-    parts = spec.split(":")
-    enchant = normalize_enchant_id(parts[0])
-    min_level = int(parts[1]) if len(parts) >= 2 and parts[1] else None
-    max_price = int(parts[2]) if len(parts) >= 3 and parts[2] else None
-    return TargetRule(enchant=enchant, min_level=min_level, max_price=max_price)
+ROMAN_EXACT: dict[str, int] = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5}
+MIN_KEYWORDS: set[str] = {"min", "cheapest", "lowest", "billig", "guenstig", "günstig"}
+
+
+def _parse_level_token(tok: str) -> int | None:
+    t = tok.strip().lower()
+    if t.isdigit():
+        return int(t)
+    return ROMAN_EXACT.get(t)
+
+
+def parse_target_spec(spec: str, strict_enchant: bool = False) -> TargetRule:
+    """
+    Parse a target rule in either colon or space-separated form:
+      - 'mending:1:10', 'unbreaking:3:11', 'sharpness:5:min', 'sharpness:min'
+      - 'mending min', 'mending 12', 'sharpness 5 17', 'fire aspect 2 min', 'effi min'
+    """
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("Empty target specification.")
+
+    if ":" in raw:
+        parts = [p.strip() for p in raw.split(":")]
+        enchant = normalize_enchant_id(parts[0])
+        if strict_enchant and enchant not in ENCHANT_ALIASES:
+            raise ValueError(f"Unknown enchantment '{parts[0]}'.")
+        min_level: int | None = None
+        max_price: int | None = None
+        if len(parts) == 2 and parts[1]:
+            if parts[1].lower() in MIN_KEYWORDS:
+                min_level = ENCHANT_MAX_LEVEL.get(enchant, 1)
+                max_price = cheapest_base_price(enchant, min_level)
+            else:
+                lvl = _parse_level_token(parts[1])
+                if lvl is None:
+                    raise ValueError(f"Invalid level '{parts[1]}' in '{spec}'.")
+                min_level = lvl
+        elif len(parts) >= 3:
+            if parts[1]:
+                if parts[1].lower() == "max":
+                    min_level = ENCHANT_MAX_LEVEL.get(enchant, 1)
+                else:
+                    lvl = _parse_level_token(parts[1])
+                    if lvl is None:
+                        raise ValueError(f"Invalid level '{parts[1]}' in '{spec}'.")
+                    min_level = lvl
+            if parts[2]:
+                if parts[2].lower() in MIN_KEYWORDS:
+                    eff_lvl = min_level if min_level is not None else ENCHANT_MAX_LEVEL.get(enchant, 1)
+                    if min_level is None:
+                        min_level = eff_lvl
+                    max_price = cheapest_base_price(enchant, eff_lvl)
+                elif parts[2].isdigit():
+                    max_price = int(parts[2])
+                else:
+                    raise ValueError(f"Invalid max price '{parts[2]}' in '{spec}'.")
+        return TargetRule(enchant=enchant, min_level=min_level, max_price=max_price)
+
+    tokens = raw.split()
+    tail_price: int | None = None
+    tail_min_price = False
+    tail_level: int | None = None
+
+    # Peel optional price ('min' or number) and optional level from the right
+    if len(tokens) >= 2 and tokens[-1].lower() in MIN_KEYWORDS:
+        tail_min_price = True
+        tokens.pop()
+        if len(tokens) >= 2:
+            maybe_lvl = _parse_level_token(tokens[-1])
+            if maybe_lvl is not None:
+                tail_level = maybe_lvl
+                tokens.pop()
+    elif len(tokens) >= 3 and tokens[-1].isdigit() and _parse_level_token(tokens[-2]) is not None:
+        tail_price = int(tokens.pop())
+        tail_level = _parse_level_token(tokens.pop())
+    elif len(tokens) >= 2 and (tokens[-1].isdigit() or tokens[-1].lower() in ROMAN_EXACT):
+        num = _parse_level_token(tokens[-1])
+        candidate_enchant = normalize_enchant_id(" ".join(tokens[:-1]))
+        max_lvl = ENCHANT_MAX_LEVEL.get(candidate_enchant, 5)
+        if num is not None:
+            tokens.pop()
+            if max_lvl == 1 and num > 1:
+                tail_level = 1
+                tail_price = num
+            elif num > max_lvl:
+                tail_level = max_lvl
+                tail_price = num
+            else:
+                tail_level = num
+
+    enchant_raw = " ".join(tokens)
+    enchant = normalize_enchant_id(enchant_raw)
+    if strict_enchant and enchant not in ENCHANT_ALIASES:
+        raise ValueError(f"Unknown enchantment '{enchant_raw}'.")
+
+    if tail_min_price:
+        if tail_level is None:
+            tail_level = ENCHANT_MAX_LEVEL.get(enchant, 1)
+        tail_price = cheapest_base_price(enchant, tail_level)
+
+    return TargetRule(enchant=enchant, min_level=tail_level, max_price=tail_price)
+
+
+# ---------------------------------------------------------------------------
+# In-game /msg whisper remote control
+# ---------------------------------------------------------------------------
+
+WHISPER_FALLBACK_PATTERNS = [
+    re.compile(r"^([A-Za-z0-9_]{1,16}) whispers to you: (.+)$"),
+    re.compile(r"^([A-Za-z0-9_]{1,16}) flüstert dir zu: (.+)$"),
+    re.compile(r"^\[(?:[^\]]*?\s)?([A-Za-z0-9_]{1,16})\s*->\s*(?:me|mir|you|dir)\]\s*(.+)$", re.IGNORECASE),
+    re.compile(r"^From ([A-Za-z0-9_]{1,16}): (.+)$"),
+]
+
+
+def extract_text_from_component(comp: Any) -> str:
+    """Recursively flatten a Minecraft JSON chat component into plain text."""
+    if comp is None:
+        return ""
+    if isinstance(comp, str):
+        return comp
+    if isinstance(comp, list):
+        return "".join(extract_text_from_component(x) for x in comp)
+    if isinstance(comp, dict):
+        parts: list[str] = []
+        if "text" in comp and isinstance(comp["text"], str):
+            parts.append(comp["text"])
+        if "extra" in comp:
+            parts.append(extract_text_from_component(comp["extra"]))
+        if not parts and "with" in comp:
+            parts.append(" ".join(extract_text_from_component(w) for w in comp["with"]))
+        return "".join(parts)
+    return str(comp)
+
+
+def parse_whisper(plain: str, styled: Any) -> tuple[str, str] | None:
+    """
+    Extract (sender, body) from an incoming Minecraft /msg whisper.
+    Uses the structured `styled` translation key first so public chat cannot spoof whispers.
+    """
+    if isinstance(styled, dict):
+        tr = styled.get("translate")
+        if tr == "commands.message.display.incoming":
+            w = styled.get("with")
+            if isinstance(w, list) and len(w) >= 2:
+                sender = extract_text_from_component(w[0]).strip()
+                body = extract_text_from_component(w[1]).strip()
+                if sender and body:
+                    return sender, body
+            return None
+        if tr in ("chat.type.text", "chat.type.emote", "commands.message.display.outgoing"):
+            return None
+
+    clean = plain.strip()
+    if clean.startswith("<"):
+        return None
+    for pat in WHISPER_FALLBACK_PATTERNS:
+        m = pat.match(clean)
+        if m:
+            return m.group(1).strip(), m.group(2).strip()
+    return None
+
+
+def send_whisper(client: HorizonClient, recipient: str, text: str) -> None:
+    """Send a /msg whisper back to a Minecraft player (auto-chunked for MC chat length limit)."""
+    safe_user = re.sub(r"[^A-Za-z0-9_]", "", recipient)
+    if not safe_user:
+        return
+    clean_text = re.sub(r"[\r\n]+", " | ", text).strip()
+    if not clean_text:
+        return
+
+    max_len = 200
+    chunks: list[str] = []
+    remaining = clean_text
+    while len(remaining) > max_len:
+        cut = remaining.rfind(" | ", 0, max_len)
+        if cut < 40:
+            cut = remaining.rfind(" ", 0, max_len)
+        if cut < 40:
+            cut = max_len
+        chunks.append(remaining[:cut].strip())
+        remaining = remaining[cut:].lstrip(" |")
+    if remaining:
+        chunks.append(remaining)
+
+    for idx, chunk in enumerate(chunks):
+        try:
+            client.cmd(f"chat /msg {safe_user} {chunk}")
+        except HorizonError as exc:
+            if "screen" in str(exc).lower():
+                try:
+                    close_to_playing(client)
+                    client.cmd(f"chat /msg {safe_user} {chunk}")
+                except HorizonError as exc2:
+                    print(f"  [MSG] Failed to whisper {safe_user}: {exc2}", flush=True)
+                    break
+            else:
+                print(f"  [MSG] Failed to whisper {safe_user}: {exc}", flush=True)
+                break
+        if idx + 1 < len(chunks):
+            time.sleep(0.18)
+
+
+def _format_inventory_read_mode(client: HorizonClient) -> str:
+    try:
+        inv = client.cmd("inventory")
+        counts = inv.get("counts") or {}
+        em = int(counts.get("minecraft:emerald", 0))
+        books = int(counts.get("minecraft:book", 0))
+        if em > 0 and books > 0:
+            return f"exact slot-650 ({em} em, {books} books)"
+        return f"OCR fallback! ({em} em, {books} books - carry emeralds+book for exact IV/V)"
+    except Exception:
+        return "unknown"
+
+
+class MsgController:
+    """Polls Horizon's chat buffer for authorized /msg whispers without replaying history."""
+
+    def __init__(self, allowed_senders: list[str]) -> None:
+        self.allowed_raw = [s.strip() for s in allowed_senders if s.strip()]
+        self.allowed_lower = {s.lower() for s in self.allowed_raw}
+        self.allow_all = "*" in self.allowed_lower
+        self.prev_chat: list[str] = []
+        self.last_sender: str | None = None
+        self.known_senders: dict[str, str] = {}  # lower -> original casing
+
+    def is_allowed(self, sender: str) -> bool:
+        return self.allow_all or sender.lower() in self.allowed_lower
+
+    def sync_baseline(self, client: HorizonClient) -> None:
+        res = client.cmd("messages 20")
+        self.prev_chat = [str(x) for x in (res.get("chat") or [])]
+
+    def poll(self, client: HorizonClient, new_chat_hint: int = 0) -> list[tuple[str, str]]:
+        res = client.cmd("messages 20")
+        curr_chat = [str(x) for x in (res.get("chat") or [])]
+        curr_styled = res.get("styled") or []
+
+        shift = len(curr_chat)
+        for k in range(len(curr_chat) + 1):
+            rem = len(curr_chat) - k
+            if rem <= len(self.prev_chat) and curr_chat[k:] == self.prev_chat[:rem]:
+                shift = k
+                break
+        if shift == 0 and new_chat_hint > 0:
+            shift = min(new_chat_hint, len(curr_chat))
+
+        self.prev_chat = curr_chat
+        if shift <= 0:
+            return []
+
+        commands: list[tuple[str, str]] = []
+        # Process oldest -> newest
+        for i in range(shift - 1, -1, -1):
+            plain = curr_chat[i]
+            styled = curr_styled[i] if i < len(curr_styled) else None
+            parsed = parse_whisper(plain, styled)
+            if not parsed:
+                continue
+            sender, body = parsed
+            if not self.is_allowed(sender):
+                print(f"  [MSG] Ignored whisper from unauthorized account '{sender}': {body}", flush=True)
+                continue
+            self.last_sender = sender
+            self.known_senders[sender.lower()] = sender
+            commands.append((sender, body))
+        return commands
+
+    def notify(self, client: HorizonClient, text: str) -> None:
+        recipients: list[str] = []
+        if self.last_sender:
+            recipients.append(self.last_sender)
+        for s in self.known_senders.values():
+            if s.lower() not in {r.lower() for r in recipients}:
+                recipients.append(s)
+        if not recipients:
+            for s in self.allowed_raw:
+                if s != "*":
+                    recipients.append(s)
+        for r in recipients:
+            send_whisper(client, r, text)
+
+
+@dataclass
+class RerollSession:
+    rules: list[TargetRule]
+    price_mode: str = "base"
+    running: bool = True
+    quit_requested: bool = False
+    lectern_pos: tuple[int, int, int] | None = None
+    lectern_pinned: bool = False
+    villager_id: int | None = None
+    villager_pinned: bool = False
+    home_pos: list[float] | None = None
+    home_yaw: float | None = None
+    home_pitch: float | None = None
+    attempt: int = 0
+    last_seq: int = 0
+    # Set whenever a /msg command mutates state in a way that should restart the current cycle
+    interrupted: bool = False
+
+    def capture_home(self, client: HorizonClient) -> None:
+        st = client.cmd("state")
+        pl = st.get("player") or {}
+        p = pl.get("position")
+        if isinstance(p, list) and len(p) == 3:
+            self.home_pos = [float(p[0]), float(p[1]), float(p[2])]
+        if isinstance(pl.get("yaw"), (int, float)):
+            self.home_yaw = float(pl["yaw"])
+        if isinstance(pl.get("pitch"), (int, float)):
+            self.home_pitch = float(pl["pitch"])
+
+    def resolve_station(self, client: HorizonClient) -> tuple[tuple[int, int, int], dict[str, Any]]:
+        """Ensure lectern_pos and an unlocked villager are resolved before rolling."""
+        if self.lectern_pos is None:
+            found_l = find_lectern(client, radius=6)
+            if not found_l:
+                raise HorizonError(
+                    "No lectern found within 6 blocks. Place a lectern or use 'lectern X Y Z'."
+                )
+            self.lectern_pos = found_l
+
+        v = find_villager(client, self.villager_id if self.villager_pinned else None, radius=8.0)
+        if not v:
+            raise HorizonError("No adult villager found within 8 blocks.")
+        vid = int(v["id"])
+        vinfo = v.get("villager") or {}
+        if int(vinfo.get("level", 1)) > 1:
+            raise HorizonError(f"Villager #{vid} is already level {vinfo.get('level')} (locked).")
+        self.villager_id = vid
+        return self.lectern_pos, v
+
+    def describe_rules(self) -> str:
+        if not self.rules:
+            return "(none)"
+        return " OR ".join(r.describe() for r in self.rules)
+
+
+def _find_player_entity(client: HorizonClient, player_name: str, radius: float = 64.0) -> dict[str, Any] | None:
+    res = client.cmd(f"entities {radius} player")
+    target_lower = player_name.strip().lower()
+    for e in res.get("entities") or []:
+        for key in ("name", "player", "custom_name", "username"):
+            val = e.get(key)
+            if isinstance(val, str) and val.strip().lower() == target_lower:
+                return e
+    return None
+
+
+def _split_goal_specs(arg_str: str) -> list[str]:
+    return [chunk.strip() for chunk in re.split(r"[,;]+", arg_str) if chunk.strip()]
+
+
+def handle_msg_command(
+    client: HorizonClient,
+    session: RerollSession,
+    msg_ctrl: MsgController,
+    sender: str,
+    raw_body: str,
+    ocr: WindowsOcrWorker | None,
+    tmp_shot: str,
+    args: argparse.Namespace,
+) -> None:
+    body = raw_body.strip()
+    if body.startswith("!"):
+        body = body[1:].strip()
+    if not body:
+        return
+
+    print(f"  [MSG] <{sender}> {body}", flush=True)
+    parts = body.split()
+    cmd = parts[0].lower()
+    rest = body[len(parts[0]):].strip()
+
+    # Normalize two-word 'goal <subcmd>' -> '<subcmd>'
+    if cmd in ("goal", "goals", "target", "targets"):
+        if not rest:
+            send_whisper(client, sender, f"Goals ({session.price_mode}): {session.describe_rules()}")
+            return
+        sub_parts = rest.split()
+        sub = sub_parts[0].lower()
+        sub_rest = rest[len(sub_parts[0]):].strip()
+        if sub in ("list", "show"):
+            send_whisper(client, sender, f"Goals ({session.price_mode}): {session.describe_rules()}")
+            return
+        if sub in ("add", "set", "remove", "rm", "del", "clear"):
+            cmd = sub
+            rest = sub_rest
+        else:
+            # Treat 'goal mending min' as 'add mending min'
+            cmd = "add"
+
+    def reply(msg: str) -> None:
+        print(f"  [MSG -> {sender}] {msg}", flush=True)
+        send_whisper(client, sender, msg)
+
+    try:
+        if cmd == "help":
+            reply(
+                "Commands: start | stop | status | inspect | quit | "
+                "goals | add <spec,...> | set <spec,...> | remove <ench> | clear | "
+                "pricemode base|adjusted | pos <x y z> [direct] | come | goto <player> | "
+                "here | lectern <x y z|auto> | villager <id|auto> | look <yaw pitch>"
+            )
+            return
+
+        if cmd == "status":
+            state_lbl = "RUNNING" if session.running else "IDLE"
+            pos_str = (
+                f"({session.home_pos[0]:.1f}, {session.home_pos[1]:.1f}, {session.home_pos[2]:.1f})"
+                if session.home_pos
+                else "unset"
+            )
+            l_str = f"{session.lectern_pos}" if session.lectern_pos else "auto"
+            v_str = f"#{session.villager_id}" if session.villager_id else "auto"
+            inv_mode = _format_inventory_read_mode(client)
+            reply(
+                f"[{state_lbl}] rolls={session.attempt} | pos={pos_str} | "
+                f"villager={v_str} | lectern={l_str} | read={inv_mode} | "
+                f"goals ({session.price_mode}): {session.describe_rules()}"
+            )
+            return
+
+        if cmd in ("list",):
+            reply(f"Goals ({session.price_mode}): {session.describe_rules()}")
+            return
+
+        if cmd in ("stop", "pause"):
+            was_running = session.running
+            session.running = False
+            session.interrupted = True
+            try:
+                close_to_playing(client)
+            except Exception:
+                pass
+            reply("Stopped rerolling (now IDLE)." if was_running else "Already IDLE.")
+            return
+
+        if cmd in ("quit", "exit", "shutdown"):
+            session.running = False
+            session.quit_requested = True
+            session.interrupted = True
+            try:
+                close_to_playing(client)
+            except Exception:
+                pass
+            reply("Shutting down reroller script. Bye!")
+            return
+
+        if cmd in ("start", "resume", "go"):
+            if not session.rules:
+                reply("Cannot start: no goals set. Example: add mending min")
+                return
+            close_to_playing(client)
+            if session.home_pos is None:
+                session.capture_home(client)
+            lpos, v = session.resolve_station(client)
+            session.running = True
+            session.interrupted = True
+            inv_mode = _format_inventory_read_mode(client)
+            reply(
+                f"Started! Villager #{v['id']} | Lectern {lpos} | {inv_mode} | "
+                f"Goals ({session.price_mode}): {session.describe_rules()}"
+            )
+            return
+
+        if cmd == "inspect":
+            close_to_playing(client)
+            v = find_villager(client, session.villager_id if session.villager_pinned else None, radius=8.0)
+            if not v:
+                reply("No villager found within 8 blocks.")
+                return
+            offers = open_and_read_trades(client, int(v["id"]), args.ui_delay, ocr, tmp_shot, args.debug_ui)
+            close_to_playing(client)
+            summary = " | ".join(o.summary() for o in offers) if offers else "(no trades detected)"
+            reply(f"Villager #{v['id']} ({(v.get('villager') or {}).get('profession')}): {summary}")
+            return
+
+        if cmd == "add":
+            specs = _split_goal_specs(rest)
+            if not specs:
+                reply("Usage: add <enchant[:lvl[:price]]>, e.g. 'add mending min, sharpness 5 17'")
+                return
+            added: list[TargetRule] = []
+            for sp in specs:
+                rule = parse_target_spec(sp, strict_enchant=True)
+                # Replace any existing rule for the same enchant+level to avoid duplicates
+                session.rules = [
+                    r for r in session.rules
+                    if not (r.enchant == rule.enchant and r.min_level == rule.min_level)
+                ]
+                session.rules.append(rule)
+                added.append(rule)
+            reply(
+                f"Added: {', '.join(r.describe() for r in added)} | "
+                f"Active ({len(session.rules)}): {session.describe_rules()}"
+            )
+            return
+
+        if cmd == "set":
+            specs = _split_goal_specs(rest)
+            if not specs:
+                reply("Usage: set <spec1, spec2>, e.g. 'set sharpness min, effi min'")
+                return
+            new_rules = [parse_target_spec(sp, strict_enchant=True) for sp in specs]
+            session.rules = new_rules
+            reply(f"Goals replaced ({len(session.rules)}): {session.describe_rules()}")
+            return
+
+        if cmd in ("remove", "rm", "del"):
+            if not rest:
+                reply("Usage: remove <enchant>, e.g. 'remove mending'")
+                return
+            targets_to_rm = [normalize_enchant_id(x) for x in _split_goal_specs(rest)]
+            before = len(session.rules)
+            session.rules = [r for r in session.rules if r.enchant not in targets_to_rm]
+            removed_cnt = before - len(session.rules)
+            if not session.rules and session.running:
+                session.running = False
+                session.interrupted = True
+            reply(
+                f"Removed {removed_cnt} goal(s). Active ({len(session.rules)}): {session.describe_rules()}"
+                + (" (paused - no goals left)" if not session.rules else "")
+            )
+            return
+
+        if cmd == "clear":
+            session.rules.clear()
+            if session.running:
+                session.running = False
+                session.interrupted = True
+            reply("Cleared all goals and paused.")
+            return
+
+        if cmd in ("pricemode", "price-mode", "price"):
+            mode = rest.strip().lower()
+            if mode not in ("base", "adjusted"):
+                reply("Usage: pricemode base | adjusted")
+                return
+            session.price_mode = mode
+            reply(f"Price mode set to '{mode}'.")
+            return
+
+        if cmd in ("here", "sethome"):
+            close_to_playing(client)
+            session.capture_home(client)
+            session.lectern_pos = None
+            session.lectern_pinned = False
+            session.villager_id = None
+            session.villager_pinned = False
+            session.interrupted = True
+            l_found = find_lectern(client, radius=6)
+            v_found = find_villager(client, None, radius=8.0)
+            p = session.home_pos
+            p_str = f"({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f})" if p else "unknown"
+            reply(
+                f"Home set to {p_str} | nearest lectern={l_found or 'none'} | "
+                f"nearest villager={('#' + str(v_found['id'])) if v_found else 'none'}"
+            )
+            return
+
+        if cmd == "lectern":
+            toks = rest.split()
+            if len(toks) == 1 and toks[0].lower() == "auto":
+                session.lectern_pos = None
+                session.lectern_pinned = False
+                session.interrupted = True
+                reply("Lectern reset to auto-detect.")
+                return
+            if len(toks) == 3:
+                lx, ly, lz = int(toks[0]), int(toks[1]), int(toks[2])
+                session.lectern_pos = (lx, ly, lz)
+                session.lectern_pinned = True
+                session.interrupted = True
+                reply(f"Lectern pinned to ({lx}, {ly}, {lz}).")
+                return
+            reply("Usage: lectern <X> <Y> <Z> | lectern auto")
+            return
+
+        if cmd == "villager":
+            toks = rest.split()
+            if len(toks) == 1 and toks[0].lower() == "auto":
+                session.villager_id = None
+                session.villager_pinned = False
+                session.interrupted = True
+                reply("Villager reset to auto-detect.")
+                return
+            if len(toks) == 1 and toks[0].lstrip("#").isdigit():
+                vid = int(toks[0].lstrip("#"))
+                session.villager_id = vid
+                session.villager_pinned = True
+                session.interrupted = True
+                reply(f"Villager pinned to #{vid}.")
+                return
+            reply("Usage: villager <entity_id> | villager auto")
+            return
+
+        if cmd == "look":
+            toks = rest.split()
+            if len(toks) != 2:
+                reply("Usage: look <yaw> <pitch>")
+                return
+            yaw, pitch = float(toks[0]), float(toks[1])
+            close_to_playing(client)
+            client.cmd(f"look {yaw:.3f} {pitch:.3f}")
+            session.home_yaw = yaw
+            session.home_pitch = pitch
+            reply(f"Looking at yaw={yaw:.1f}, pitch={pitch:.1f}.")
+            return
+
+        if cmd in ("pos", "goto", "move", "come"):
+            session.running = False
+            session.interrupted = True
+            close_to_playing(client)
+
+            toks = rest.split()
+            direct_flag = ""
+            if toks and toks[-1].lower() in ("direct", "--direct"):
+                direct_flag = " --direct"
+                toks.pop()
+
+            target_xyz: tuple[float, float, float] | None = None
+            near_r = 0.5
+            if cmd == "come" or (len(toks) == 1 and not re.match(r"^-?\d+(\.\d+)?$", toks[0])):
+                pname = sender if cmd == "come" else toks[0]
+                ent = _find_player_entity(client, pname, radius=64.0)
+                if not ent or not isinstance(ent.get("pos"), list) or len(ent["pos"]) != 3:
+                    reply(f"Cannot see player '{pname}' within 64 blocks.")
+                    return
+                ep = ent["pos"]
+                target_xyz = (float(ep[0]), float(ep[1]), float(ep[2]))
+                near_r = 1.5
+            elif len(toks) == 3:
+                target_xyz = (float(toks[0]), float(toks[1]), float(toks[2]))
+            else:
+                reply("Usage: pos <X> <Y> <Z> [direct] | goto <player> | come")
+                return
+
+            tx, ty, tz = target_xyz
+            reply(f"Walking to ({tx:.1f}, {ty:.1f}, {tz:.1f})...")
+            res = client.cmd(f"goto {tx:.2f} {ty:.2f} {tz:.2f} --near {near_r:.1f}{direct_flag} --timeout 45")
+            session.capture_home(client)
+            session.lectern_pos = None
+            session.lectern_pinned = False
+            session.villager_id = None
+            session.villager_pinned = False
+            l_found = find_lectern(client, radius=6)
+            v_found = find_villager(client, None, radius=8.0)
+            p = session.home_pos
+            p_str = f"({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f})" if p else str(res.get("position"))
+            reply(
+                f"Arrived at {p_str} | nearest lectern={l_found or 'none'} | "
+                f"nearest villager={('#' + str(v_found['id'])) if v_found else 'none'}. Send 'start' to begin."
+            )
+            return
+
+        reply(f"Unknown command '{cmd}'. Send 'help' for commands.")
+    except (ValueError, HorizonError) as exc:
+        reply(f"Error: {exc}")
+
+
+def poll_and_process_messages(
+    client: HorizonClient,
+    session: RerollSession,
+    msg_ctrl: MsgController | None,
+    ocr: WindowsOcrWorker | None,
+    tmp_shot: str,
+    args: argparse.Namespace,
+    new_chat_hint: int = 0,
+) -> bool:
+    """Poll /msg whispers and execute any commands. Returns True if rolling was interrupted."""
+    if msg_ctrl is None:
+        return False
+    session.interrupted = False
+    cmds = msg_ctrl.poll(client, new_chat_hint=new_chat_hint)
+    for sender, body in cmds:
+        handle_msg_command(client, session, msg_ctrl, sender, body, ocr, tmp_shot, args)
+        if session.quit_requested:
+            return True
+    return session.interrupted
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1163,7 +1911,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--target",
         action="append",
         default=[],
-        help="Repeatable target spec 'enchant[:min_level[:max_price]]', e.g. --target mending:1:14 --target unbreaking:3:20",
+        help="Repeatable target spec 'enchant[:min_level[:max_price|min]]', e.g. --target mending:1:10 --target sharpness:5:min",
     )
     p.add_argument("--match", help="Case-insensitive regex/substring match against raw trade text/tooltip.")
     p.add_argument("--lectern", nargs=3, type=int, metavar=("X", "Y", "Z"), help="Lectern block coordinates (auto-detected if omitted).")
@@ -1177,6 +1925,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stop-on-pause", action="store_true", help="Exit if you open the pause menu instead of waiting.")
     p.add_argument("--inspect", action="store_true", help="Dry-run: open nearest villager, read trades, and exit.")
     p.add_argument("--debug-ui", action="store_true", help="Print raw OCR lines on every roll.")
+    p.add_argument(
+        "--msg-control",
+        action="store_true",
+        help="Enable full remote control via in-game /msg whispers (goals, position, start/stop).",
+    )
+    p.add_argument(
+        "--allow-sender",
+        action="append",
+        default=[],
+        help="Repeatable Minecraft username allowed to control the bot via /msg (use '*' to allow anyone). Required with --msg-control.",
+    )
+    p.add_argument(
+        "--idle",
+        action="store_true",
+        help="With --msg-control, start paused/idle waiting for a /msg 'start' command.",
+    )
     return p
 
 
@@ -1197,13 +1961,26 @@ def main() -> int:
     if args.match:
         rules.append(TargetRule(text_match=args.match, max_price=args.max_price))
 
-    if not args.inspect and not rules:
-        print("Error: specify at least one target (--enchant, --target, or --match), or use --inspect.", file=sys.stderr)
+    if args.msg_control and not args.allow_sender:
+        print(
+            "Error: --msg-control requires at least one --allow-sender <username> "
+            "(or --allow-sender '*' to allow any account).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not args.inspect and not rules and not args.msg_control:
+        print(
+            "Error: specify at least one target (--enchant, --target, or --match), "
+            "or use --inspect / --msg-control.",
+            file=sys.stderr,
+        )
         return 2
 
     client = HorizonClient(control_path=args.control_file)
     ocr: WindowsOcrWorker | None = WindowsOcrWorker() if os.name == "nt" else None
     tmp_shot = os.path.join(tempfile.gettempdir(), "horizon-librarian-tooltip.png")
+    msg_ctrl: MsgController | None = MsgController(args.allow_sender) if args.msg_control else None
 
     try:
         client.connect()
@@ -1226,171 +2003,241 @@ def main() -> int:
                 )
             return 0
 
-        # Resolve lectern coordinates
-        if args.lectern:
-            lx, ly, lz = args.lectern
-        else:
-            found_l = find_lectern(client, radius=6)
-            if not found_l:
-                print(
-                    "Error: no lectern found within 6 blocks. Place the lectern once in front of the villager "
-                    "(or pass --lectern X Y Z).",
-                    file=sys.stderr,
-                )
-                return 1
-            lx, ly, lz = found_l
-
-        # Resolve villager
-        villager = find_villager(client, args.villager, radius=8.0)
-        if not villager:
-            print("Error: no adult villager found within 8 blocks.", file=sys.stderr)
-            return 1
-        vid = int(villager["id"])
-        vinfo = villager.get("villager") or {}
-        if int(vinfo.get("level", 1)) > 1:
-            print(
-                f"Error: villager #{vid} is already level {vinfo.get('level')} (trades are locked and cannot be rerolled).",
-                file=sys.stderr,
-            )
-            return 1
-
-        # Note: both slot-650 (when carrying emeralds+book) and Buy-A pixel count support --max-price!
-
         ev_init = client.cmd("events")
-        last_seq = int(ev_init.get("last", 0))
-        st_init = client.cmd("state")
-        pl_init = st_init.get("player") or {}
-        p_init = pl_init.get("position")
-        home_pos = [float(p_init[0]), float(p_init[1]), float(p_init[2])] if isinstance(p_init, list) and len(p_init) == 3 else None
-        home_yaw = float(pl_init["yaw"]) if isinstance(pl_init.get("yaw"), (int, float)) else None
-        home_pitch = float(pl_init["pitch"]) if isinstance(pl_init.get("pitch"), (int, float)) else None
+        session = RerollSession(
+            rules=rules,
+            price_mode=args.price_mode,
+            running=(not args.idle) and bool(rules),
+            lectern_pos=tuple(args.lectern) if args.lectern else None,
+            lectern_pinned=bool(args.lectern),
+            villager_id=args.villager,
+            villager_pinned=(args.villager is not None),
+            last_seq=int(ev_init.get("last", 0)),
+        )
+        session.capture_home(client)
 
-        print(f"Target villager: #{vid} (profession={vinfo.get('profession')}, distance={villager.get('distance', 0):.1f})")
-        print(f"Lectern position: ({lx}, {ly}, {lz})")
-        print("Looking for: " + " OR ".join(r.describe() for r in rules) + f" (price mode: {args.price_mode})")
+        if msg_ctrl is not None:
+            msg_ctrl.sync_baseline(client)
+            allowed_disp = ", ".join(msg_ctrl.allowed_raw)
+            print(f"Remote /msg control ENABLED (allowed senders: {allowed_disp})")
+
+        if session.running:
+            try:
+                lpos, villager = session.resolve_station(client)
+                vinfo = villager.get("villager") or {}
+                print(
+                    f"Target villager: #{villager['id']} "
+                    f"(profession={vinfo.get('profession')}, distance={villager.get('distance', 0):.1f})"
+                )
+                print(f"Lectern position: {lpos}")
+                print(f"Looking for: {session.describe_rules()} (price mode: {session.price_mode})")
+                print(f"Trade read mode: {_format_inventory_read_mode(client)}")
+            except HorizonError as exc:
+                if msg_ctrl is not None:
+                    print(f"Startup note ({exc}) — starting IDLE waiting for /msg commands.", flush=True)
+                    session.running = False
+                else:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 1
+        else:
+            print(f"Starting IDLE — waiting for /msg commands (goals: {session.describe_rules()}).")
+
         print("Press Ctrl+C in this terminal at any time to stop.\n", flush=True)
 
-        attempt = 0
-        while args.max_attempts == 0 or attempt < args.max_attempts:
-            last_seq = check_safety(client, last_seq, args.stop_on_pause)
-
-            villager = None
-            for _ in range(10):
-                villager = find_villager(client, vid, radius=12.0)
-                if villager:
+        while not session.quit_requested:
+            session.last_seq, chat_hint = check_safety(client, session.last_seq, args.stop_on_pause)
+            if poll_and_process_messages(client, session, msg_ctrl, ocr, tmp_shot, args, new_chat_hint=chat_hint):
+                if session.quit_requested:
                     break
-                time.sleep(0.25)
-            if not villager:
-                raise HorizonError(f"Lost sight of villager #{vid} within 12 blocks.")
-            vinfo = villager.get("villager") or {}
-            if int(vinfo.get("level", 1)) > 1:
-                raise HorizonError(f"Villager #{vid} reached level {vinfo.get('level')} (locked). Stopping.")
-            prof = str(vinfo.get("profession", "none"))
+                continue
 
-            if prof == "librarian":
-                attempt += 1
-                offers = open_and_read_trades(client, vid, args.ui_delay, ocr, tmp_shot, args.debug_ui)
-                summary = " | ".join(o.summary() for o in offers) if offers else "(no trades detected)"
-                print(f"[#{attempt}] {summary}", flush=True)
+            if not session.running:
+                time.sleep(0.35)
+                continue
 
-                for offer in offers:
-                    for rule in rules:
-                        if matches_target(offer, rule, price_mode=args.price_mode):
-                            print("\n" + "=" * 60)
-                            print(f"MATCH FOUND on roll #{attempt}!")
-                            print(f"  Rule:  {rule.describe()} ({args.price_mode} price)")
-                            print(f"  Trade: {offer.summary()}")
-                            print("=" * 60, flush=True)
-                            if args.close_on_match:
-                                close_to_playing(client)
-                            beep_alert()
-                            return 0
+            if args.max_attempts != 0 and session.attempt >= args.max_attempts:
+                if msg_ctrl is not None:
+                    msg = f"Reached --max-attempts ({args.max_attempts}) without a match. Now IDLE."
+                    print(msg, flush=True)
+                    msg_ctrl.notify(client, msg)
+                    session.running = False
+                    continue
+                print(f"Reached --max-attempts ({args.max_attempts}) without finding a match.")
+                return 1
 
-                close_to_playing(client)
+            try:
+                if session.lectern_pos is None or session.villager_id is None:
+                    session.resolve_station(client)
+                assert session.lectern_pos is not None and session.villager_id is not None
+                lx, ly, lz = session.lectern_pos
+                vid = session.villager_id
 
-            # Step 1: Break lectern if present
-            blk = client.cmd(f"block {lx} {ly} {lz}")
-            blk_name = str(blk.get("block") or blk.get("state") or "")
-            if "lectern" in blk_name:
-                inv = client.cmd("inventory")
-                axe_slot, _, _ = find_best_axe_slot(inv, args.min_durability)
-                if axe_slot is not None:
-                    client.cmd(f"select {axe_slot + 1}")
-                client.cmd(f"break {lx} {ly} {lz} --timeout 10")
-
-                drop_start = time.time()
-                warned_drop = False
-                while True:
-                    last_seq = check_safety(client, last_seq, args.stop_on_pause)
-                    v_now = find_villager(client, vid, radius=10.0)
-                    if v_now and (v_now.get("villager") or {}).get("profession") == "none":
+                villager = None
+                for _ in range(10):
+                    villager = find_villager(client, vid, radius=12.0)
+                    if villager:
                         break
-                    elapsed = time.time() - drop_start
-                    if elapsed > 6.0 and not warned_drop:
+                    time.sleep(0.25)
+                if not villager:
+                    raise HorizonError(f"Lost sight of villager #{vid} within 12 blocks.")
+                vinfo = villager.get("villager") or {}
+                if int(vinfo.get("level", 1)) > 1:
+                    raise HorizonError(f"Villager #{vid} reached level {vinfo.get('level')} (locked). Stopping.")
+                prof = str(vinfo.get("profession", "none"))
+
+                if prof == "librarian":
+                    session.attempt += 1
+                    offers = open_and_read_trades(client, vid, args.ui_delay, ocr, tmp_shot, args.debug_ui)
+                    summary = " | ".join(o.summary() for o in offers) if offers else "(no trades detected)"
+                    print(f"[#{session.attempt}] {summary}", flush=True)
+
+                    matched_pair: tuple[ParsedOffer, TargetRule] | None = None
+                    for offer in offers:
+                        for rule in session.rules:
+                            if matches_target(offer, rule, price_mode=session.price_mode):
+                                matched_pair = (offer, rule)
+                                break
+                        if matched_pair is not None:
+                            break
+
+                    if matched_pair is not None:
+                        offer, rule = matched_pair
+                        print("\n" + "=" * 60)
+                        print(f"MATCH FOUND on roll #{session.attempt}!")
+                        print(f"  Rule:  {rule.describe()} ({session.price_mode} price)")
+                        print(f"  Trade: {offer.summary()}")
+                        print("=" * 60, flush=True)
+                        if args.close_on_match:
+                            close_to_playing(client)
+                        beep_alert()
+                        if msg_ctrl is not None:
+                            msg_ctrl.notify(
+                                client,
+                                f"MATCH FOUND on roll #{session.attempt}! {offer.summary()} "
+                                f"(rule: {rule.describe()}). Trade UI open — paused & waiting for /msg.",
+                            )
+                            session.running = False
+                            continue
+                        return 0
+
+                    close_to_playing(client)
+
+                # Check for /msg right after inspecting trades so 'stop' reacts before breaking lectern
+                session.last_seq, chat_hint = check_safety(client, session.last_seq, args.stop_on_pause)
+                if poll_and_process_messages(client, session, msg_ctrl, ocr, tmp_shot, args, new_chat_hint=chat_hint):
+                    continue
+                if not session.running or session.quit_requested:
+                    continue
+
+                # Step 1: Break lectern if present
+                blk = client.cmd(f"block {lx} {ly} {lz}")
+                blk_name = str(blk.get("block") or blk.get("state") or "")
+                if "lectern" in blk_name:
+                    inv = client.cmd("inventory")
+                    axe_slot, _, _ = find_best_axe_slot(inv, args.min_durability)
+                    if axe_slot is not None:
+                        client.cmd(f"select {axe_slot + 1}")
+                    client.cmd(f"break {lx} {ly} {lz} --timeout 10")
+
+                    drop_start = time.time()
+                    warned_drop = False
+                    aborted_wait = False
+                    while True:
+                        session.last_seq, chat_hint = check_safety(client, session.last_seq, args.stop_on_pause)
+                        if poll_and_process_messages(client, session, msg_ctrl, ocr, tmp_shot, args, new_chat_hint=chat_hint):
+                            aborted_wait = True
+                            break
+                        if not session.running or session.quit_requested:
+                            aborted_wait = True
+                            break
+                        v_now = find_villager(client, vid, radius=10.0)
+                        if v_now and (v_now.get("villager") or {}).get("profession") == "none":
+                            break
+                        elapsed = time.time() - drop_start
+                        if elapsed > 6.0 and not warned_drop:
+                            st = client.cmd("state")
+                            tod = (st.get("time") or {}).get("time_of_day") if isinstance(st.get("time"), dict) else st.get("time")
+                            print(
+                                f"  Waiting for villager #{vid} to drop profession (time_of_day={tod}). "
+                                "Villagers only change jobs during daytime work hours (ticks 2000–9000).",
+                                flush=True,
+                            )
+                            warned_drop = True
+                        time.sleep(0.25)
+                    if aborted_wait:
+                        continue
+
+                # Step 2: Place lectern back (making sure we're clear of the lectern cell first)
+                lectern_slot = ensure_lectern_in_hotbar(
+                    client,
+                    allow_collect=not args.no_collect,
+                    lectern_pos=(lx, ly, lz),
+                    home_pos=session.home_pos,
+                    home_yaw=session.home_yaw,
+                    home_pitch=session.home_pitch,
+                )
+                ensure_clear_of_block(client, lx, ly, lz, session.home_pos)
+                client.cmd(f"select {lectern_slot + 1}")
+                sneak_flag = " --sneak" if args.sneak else ""
+                try:
+                    client.cmd(f"place {lx} {ly} {lz}{sneak_flag}")
+                except HorizonError as exc:
+                    print(f"  Place failed ({exc}), stepping back and retrying...", flush=True)
+                    return_to_home(client, session.home_pos, session.home_yaw, session.home_pitch, (lx, ly, lz))
+                    time.sleep(0.3)
+                    client.cmd(f"place {lx} {ly} {lz}{sneak_flag}")
+                if session.home_yaw is not None and session.home_pitch is not None:
+                    client.cmd(f"look {session.home_yaw:.3f} {session.home_pitch:.3f}")
+
+                # Step 3: Wait for villager to claim lectern and become librarian
+                claim_start = time.time()
+                warned_work_hours = False
+                missing_ticks = 0
+                while True:
+                    session.last_seq, chat_hint = check_safety(client, session.last_seq, args.stop_on_pause)
+                    if poll_and_process_messages(client, session, msg_ctrl, ocr, tmp_shot, args, new_chat_hint=chat_hint):
+                        break
+                    if not session.running or session.quit_requested:
+                        break
+                    v_now = find_villager(client, vid, radius=12.0)
+                    if not v_now:
+                        missing_ticks += 1
+                        if missing_ticks >= 20:
+                            raise HorizonError(f"Villager #{vid} disappeared while waiting for lectern claim.")
+                        time.sleep(0.25)
+                        continue
+                    missing_ticks = 0
+                    cur_prof = (v_now.get("villager") or {}).get("profession")
+                    if cur_prof == "librarian":
+                        break
+                    elapsed = time.time() - claim_start
+                    if elapsed > 8.0 and not warned_work_hours:
                         st = client.cmd("state")
                         tod = (st.get("time") or {}).get("time_of_day") if isinstance(st.get("time"), dict) else st.get("time")
                         print(
-                            f"  Waiting for villager #{vid} to drop profession (time_of_day={tod}). "
-                            "Villagers only change jobs during daytime work hours (ticks 2000–9000).",
+                            f"  Still waiting for villager #{vid} to become librarian "
+                            f"(current={cur_prof}, time_of_day={tod}). "
+                            "Villagers only claim jobs during work hours (~2000–9000) and if no other villager stole the lectern.",
                             flush=True,
                         )
-                        warned_drop = True
+                        warned_work_hours = True
                     time.sleep(0.25)
 
-            # Step 2: Place lectern back (making sure we're clear of the lectern cell first)
-            lectern_slot = ensure_lectern_in_hotbar(
-                client,
-                allow_collect=not args.no_collect,
-                lectern_pos=(lx, ly, lz),
-                home_pos=home_pos,
-                home_yaw=home_yaw,
-                home_pitch=home_pitch,
-            )
-            ensure_clear_of_block(client, lx, ly, lz, home_pos)
-            client.cmd(f"select {lectern_slot + 1}")
-            sneak_flag = " --sneak" if args.sneak else ""
-            try:
-                client.cmd(f"place {lx} {ly} {lz}{sneak_flag}")
             except HorizonError as exc:
-                print(f"  Place failed ({exc}), stepping back and retrying...", flush=True)
-                return_to_home(client, home_pos, home_yaw, home_pitch, (lx, ly, lz))
-                time.sleep(0.3)
-                client.cmd(f"place {lx} {ly} {lz}{sneak_flag}")
-            if home_yaw is not None and home_pitch is not None:
-                client.cmd(f"look {home_yaw:.3f} {home_pitch:.3f}")
-
-            # Step 3: Wait for villager to claim lectern and become librarian
-            claim_start = time.time()
-            warned_work_hours = False
-            missing_ticks = 0
-            while True:
-                last_seq = check_safety(client, last_seq, args.stop_on_pause)
-                v_now = find_villager(client, vid, radius=12.0)
-                if not v_now:
-                    missing_ticks += 1
-                    if missing_ticks >= 20:
-                        raise HorizonError(f"Villager #{vid} disappeared while waiting for lectern claim.")
-                    time.sleep(0.25)
+                # In --msg-control mode, recover to IDLE and notify controller unless player hurt/dead/disconnected
+                err_msg = str(exc)
+                if msg_ctrl is not None and "Safety abort" not in err_msg and "Control socket closed" not in err_msg:
+                    print(f"\nPaused due to error: {err_msg}", flush=True)
+                    session.running = False
+                    try:
+                        close_to_playing(client)
+                    except Exception:
+                        pass
+                    msg_ctrl.notify(client, f"Paused (error): {err_msg}")
                     continue
-                missing_ticks = 0
-                cur_prof = (v_now.get("villager") or {}).get("profession")
-                if cur_prof == "librarian":
-                    break
-                elapsed = time.time() - claim_start
-                if elapsed > 8.0 and not warned_work_hours:
-                    st = client.cmd("state")
-                    tod = (st.get("time") or {}).get("time_of_day") if isinstance(st.get("time"), dict) else st.get("time")
-                    print(
-                        f"  Still waiting for villager #{vid} to become librarian "
-                        f"(current={cur_prof}, time_of_day={tod}). "
-                        "Villagers only claim jobs during work hours (~2000–9000) and if no other villager stole the lectern.",
-                        flush=True,
-                    )
-                    warned_work_hours = True
-                time.sleep(0.25)
+                raise
 
-        print(f"Reached --max-attempts ({args.max_attempts}) without finding a match.")
-        return 1
+        return 0
 
     except KeyboardInterrupt:
         print("\nStopped by user (Ctrl+C).")
