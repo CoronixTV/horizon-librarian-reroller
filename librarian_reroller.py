@@ -1401,16 +1401,19 @@ def parse_whisper(plain: str, styled: Any) -> tuple[str, str] | None:
     return None
 
 
-def send_whisper(client: HorizonClient, recipient: str, text: str) -> None:
-    """Send a /msg whisper back to a Minecraft player (auto-chunked for MC chat length limit)."""
+def send_whisper(client: HorizonClient, recipient: str, text: str, reply_cmd: str = "/minecraft:msg") -> None:
+    """Send a whisper back to a Minecraft player (auto-chunked for MC chat length limit)."""
     safe_user = re.sub(r"[^A-Za-z0-9_]", "", recipient)
     if not safe_user:
         return
     clean_text = re.sub(r"[\r\n]+", " | ", text).strip()
     if not clean_text:
         return
+    cmd_prefix = reply_cmd.strip() or "/minecraft:msg"
+    if not cmd_prefix.startswith("/"):
+        cmd_prefix = "/" + cmd_prefix
 
-    max_len = 200
+    max_len = 190
     chunks: list[str] = []
     remaining = clean_text
     while len(remaining) > max_len:
@@ -1426,12 +1429,12 @@ def send_whisper(client: HorizonClient, recipient: str, text: str) -> None:
 
     for idx, chunk in enumerate(chunks):
         try:
-            client.cmd(f"chat /msg {safe_user} {chunk}")
+            client.cmd(f"chat {cmd_prefix} {safe_user} {chunk}")
         except HorizonError as exc:
             if "screen" in str(exc).lower():
                 try:
                     close_to_playing(client)
-                    client.cmd(f"chat /msg {safe_user} {chunk}")
+                    client.cmd(f"chat {cmd_prefix} {safe_user} {chunk}")
                 except HorizonError as exc2:
                     print(f"  [MSG] Failed to whisper {safe_user}: {exc2}", flush=True)
                     break
